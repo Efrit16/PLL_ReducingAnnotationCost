@@ -19,6 +19,47 @@ from sklearn.tree import DecisionTreeClassifier
 warnings.filterwarnings("ignore")
 
 
+_HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+
+
+def _find(sub, marker, roots=None):
+    roots = roots or [_HERE, os.getcwd(), os.path.dirname(_HERE), os.path.dirname(os.getcwd())]
+    tried = []
+    for r in roots:
+        for d in ([os.path.join(r, sub), r] if sub else [r]):
+            tried.append(d)
+            if os.path.exists(os.path.join(d, marker)):
+                return d
+    for r in roots[:2]:
+        for root, _dirs, files in os.walk(r):
+            if marker in files:
+                return root
+            if root.count(os.sep) - r.count(os.sep) >= 3:
+                _dirs[:] = []
+    print(f"[paths] could not find {marker}; looked in:\n  " + "\n  ".join(dict.fromkeys(tried)))
+    return os.path.join(_HERE, sub)
+
+IDE_MODE        = "r2"
+IDE_DATA_DIR    = _find("data", "floor_S_df_cleaned.csv")
+IDE_MAIN_DIR    = _find("results_revision4_paper", "stats_noninferiority.csv")
+IDE_HL_DIR      = _find(os.path.join("results_revision4_paper", "hardlabel"), "hardlabel_fold_metrics.csv")
+IDE_OUT_DIR     = os.path.join(_HERE, "results_r2")
+IDE_R2_PARTS    = ["tables", "seedcov", "holdout", "imbalance"]
+IDE_R2_IMBALANCE = ["ros", "rus", "logit_adj"]
+IDE_HOLDOUT_FRAC = 0.20
+IDE_HOLDOUT_PLACEMENTS = 5
+IDE_QUICK       = False
+IDE_LR_CHECK    = False
+IDE_PLACEMENTS  = 2
+IDE_DATASETS    = ["Floor_S", "ROBOD_R1", "ROBOD_R2", "ROBOD_R3", "ROBOD_R4", "ROBOD_R5"]
+IDE_BUDGETS     = [0.10, 0.20, 0.40, 0.60, 0.80, 1.00]
+IDE_CAND_MODES  = "seed_only,oracle_true,proxy_q90,proxy_q95"
+IDE_IMBALANCE   = "none"
+IDE_TAU_MODE    = "fixed"
+IDE_TAU         = 0.25
+IDE_TAU_TARGET  = 0.90
+
+
 CLASS_NAMES = ["Empty", "Low", "Moderate", "High"]
 
 
@@ -127,6 +168,15 @@ class Config:
     tau_run_pll: bool = True
     tau_pll_grid: Tuple[float, ...] = (0.05, 0.10, 0.25, 0.40)
     decomp_budgets: Tuple[float, ...] = (0.10, 0.40)
+
+    holdout_frac: float = 0.20
+    holdout_min_frac: float = 0.15
+    holdout_max_frac: float = 0.30
+    holdout_placements: int = 5
+    holdout_boot: int = 1000
+    holdout_cand_modes: Tuple[str, ...] = ("seed_only", "oracle_true")
+    r2_parts: Tuple[str, ...] = ("tables", "seedcov", "holdout", "imbalance")
+    r2_imbalance_modes: Tuple[str, ...] = ("ros", "rus", "logit_adj")
 
     def n_folds(self, name):  return self.n_folds_floor if name == "Floor_S" else self.n_folds_robod
     def purge(self, name):    return pd.Timedelta(hours=self.purge_hours_floor if name == "Floor_S" else self.purge_hours_robod)
@@ -454,18 +504,61 @@ def smote_resample(X, y, cfg: Config, seed=0):
     return np.vstack(Xn), np.concatenate(yn)
 
 
+def random_oversample(X, y, cfg: Config, seed=0):
+    rng = np.random.RandomState(seed)
+    cnt = np.bincount(y)
+    target = int(np.ceil(cfg.smote_ratio * cnt.max()))
+    idx = [np.arange(len(y))]
+    for c in np.where((cnt > 0) & (cnt < target))[0]:
+        idx.append(rng.choice(np.where(y == c)[0], target - cnt[c], replace=True))
+    idx = np.concatenate(idx)
+    return X[idx], y[idx]
+
+
+def random_undersample(X, y, cfg: Config, seed=0):
+    rng = np.random.RandomState(seed)
+    cnt = np.bincount(y)
+    target = int(np.median(cnt[cnt > 0]))
+    idx = []
+    for c in np.where(cnt > 0)[0]:
+        rows = np.where(y == c)[0]
+        idx.append(rng.choice(rows, target, replace=False) if len(rows) > target else rows)
+    idx = np.sort(np.concatenate(idx))
+    return X[idx], y[idx]
+
+
+class _LogitAdjusted:
+    def __init__(self, clf, prior):
+        self.clf, self.classes_ = clf, clf.classes_
+        self.w = 1.0 / np.maximum(prior[clf.classes_.astype(int)], 1e-12)
+
+    def predict_proba(self, X):
+        p = self.clf.predict_proba(X) * self.w
+        return p / p.sum(1, keepdims=True)
+
+    def predict(self, X):
+        return self.classes_[self.predict_proba(X).argmax(1)]
+
+
 def fit_lr(X, y, cfg: Config, C=None, solver="lbfgs", seed=0, imbalance=None):
     imb = cfg.imbalance if imbalance is None else imbalance
     if len(np.unique(y)) < 2:
         return _Const(int(y[0]))
     cw = cfg.lr_class_weight
+    prior = np.bincount(y, minlength=4) / len(y)
     if imb == "smote":
         X, y = smote_resample(X, y, cfg, seed=seed)
+    elif imb == "ros":
+        X, y = random_oversample(X, y, cfg, seed=seed)
+    elif imb == "rus":
+        X, y = random_undersample(X, y, cfg, seed=seed)
     elif imb == "weight":
         cw = "balanced"
     clf = LogisticRegression(max_iter=500, C=cfg.lr_C if C is None else C, solver=solver,
-                             class_weight=cw, random_state=seed)
-    return clf.fit(X, y)
+                             class_weight=cw, random_state=seed).fit(X, y)
+    if imb == "logit_adj":
+        return _LogitAdjusted(clf, prior)
+    return clf
 
 
 def safe_proba(clf, X, K):
@@ -1322,19 +1415,482 @@ def run_coverage_pack(cfg: Config):
     make_figures(cfg)
 
 
-IDE_MODE       = "revision"
-IDE_DATA_DIR   = os.path.join(os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd(), "data")
-IDE_OUT_DIR    = os.path.join(os.path.dirname(IDE_DATA_DIR), "results_revision4_paper")
-IDE_QUICK      = False
-IDE_LR_CHECK   = False
-IDE_PLACEMENTS = 2
-IDE_DATASETS   = ["Floor_S", "ROBOD_R1", "ROBOD_R2", "ROBOD_R3", "ROBOD_R4", "ROBOD_R5"]
-IDE_BUDGETS    = [0.10, 0.20, 0.40, 0.60, 0.80, 1.00]
-IDE_CAND_MODES = "seed_only,oracle_true,proxy_q90,proxy_q95"
-IDE_IMBALANCE  = "none"
-IDE_TAU_MODE   = "fixed"
-IDE_TAU        = 0.25
-IDE_TAU_TARGET = 0.90
+def _fast_scores(yt, yp, w=None, K=4):
+    w = np.ones(len(yt)) if w is None else w
+    cm = np.bincount(yt * K + yp, weights=w, minlength=K * K).reshape(K, K)
+    tot = cm.sum()
+    acc = np.trace(cm) / tot if tot > 0 else np.nan
+    tp = np.diag(cm); sup = cm.sum(1); pred = cm.sum(0)
+    present = (sup + pred) > 0
+    den = sup + pred
+    f1 = np.where(den > 0, 2 * tp / np.where(den > 0, den, 1), 0.0)
+    return acc, f1[present].mean()
+
+
+def _nb_interval(x, n_tr, n_te, alpha=0.05):
+    x = np.asarray(x, float); x = x[~np.isnan(x)]; K = len(x)
+    if K < 2:
+        return np.nan, np.nan, np.nan, K
+    se = np.sqrt((1 / K + n_te / n_tr) * x.var(ddof=1))
+    t = stats.t.ppf(1 - alpha / 2, K - 1)
+    return x.mean(), x.mean() - t * se, x.mean() + t * se, K
+
+
+def _holdout_split(ds: Dataset, cfg: Config):
+    n = len(ds.y)
+    target = int(round((1 - cfg.holdout_frac) * n))
+    starts = np.where(np.r_[True, ds.segment[1:] != ds.segment[:-1]])[0]
+    ok = [s for s in starts if cfg.holdout_min_frac <= (n - s) / n <= cfg.holdout_max_frac]
+    if ok:
+        cut = min(ok, key=lambda s: abs(s - target)); unit = "recording-segment boundary"
+    else:
+        cut = target; unit = "time cut"
+    t = ds.times.reset_index(drop=True)
+    te = np.arange(cut, n)
+    tr = np.where(t < t.iloc[cut] - cfg.purge(ds.name))[0]
+    return tr, te, unit
+
+
+def run_holdout(cfg: Config):
+    out = os.path.join(cfg.out_dir, "holdout"); os.makedirs(out, exist_ok=True)
+    rows, preds, cands, splits = [], [], [], []
+    t0 = time.time(); K = 4
+    for ds_i, name in enumerate(cfg.datasets):
+        ds = load_dataset(cfg, name); spd = ds.steps_per_day
+        tr, te, unit = _holdout_split(ds, cfg)
+        X_tr, X_te, y_tr, y_te = ds.X[tr], ds.X[te], ds.y[tr], ds.y[te]
+        day = ds.times.iloc[te].dt.floor("D").values
+        splits.append({"dataset": name, "split_unit": unit,
+                       "train_start": str(ds.times.iloc[tr[0]]), "train_end": str(ds.times.iloc[tr[-1]]),
+                       "test_start": str(ds.times.iloc[te[0]]), "test_end": str(ds.times.iloc[te[-1]]),
+                       "n_train": len(tr), "n_test": len(te), "test_days": int(len(np.unique(day))),
+                       "test_frac": len(te) / len(ds.y),
+                       **{f"test_share_c{c}": float((y_te == c).mean()) for c in range(K)},
+                       **{f"train_share_c{c}": float((y_tr == c).mean()) for c in range(K)}})
+        ctx = FoldContext(X_tr, X_te, cfg)
+
+        def log(method, b, pl, pred, n_seed):
+            acc, f1 = _score(y_te, pred)
+            rows.append({"dataset": name, "placement": pl, "budget": b, "method": method,
+                         "accuracy": acc, "macro_f1": f1, "n_seed": n_seed, "seed_days": n_seed / spd,
+                         "n_train": len(tr), "n_test": len(te)})
+            preds.append(pd.DataFrame({"dataset": name, "placement": pl, "budget": b, "method": method,
+                                       "row": te, "day": day, "y_true": y_te, "y_pred": pred}))
+
+        log("Supervised LR", 1.0, -1, supervised_lr(ctx, y_tr, np.arange(len(tr)), cfg, cfg.master_seed), len(tr))
+        for pl in range(cfg.holdout_placements):
+            rseed = derived_seed(cfg, ds_i, 900, pl)
+            for b in [b for b in cfg.budgets if b < 1.0]:
+                pos = seed_indices(len(tr), spd, cfg.chunk_days(name), b, rseed)
+                log("Supervised LR (seed only)", b, pl, supervised_lr(ctx, y_tr, pos, cfg, rseed), len(pos))
+                dt = _fit_tree(X_tr[pos], y_tr[pos], cfg, rseed)
+                P = _leaf_proba(dt, X_tr, K)
+                yh = P.argmax(1); yh[pos] = y_tr[pos]
+                clf = fit_lr(ctx.Xtr, yh, cfg, seed=rseed, imbalance="none")
+                log("LR, DT-CG hard labels", b, pl, clf.predict(ctx.Xte), len(pos))
+                for mode in cfg.holdout_cand_modes:
+                    M, M_te = dtcg_candidates(X_tr, y_tr, pos, K, cfg, mode=mode, rs=rseed, X_te=X_te)
+                    cands.append({"dataset": name, "placement": pl, "budget": b, "cand_mode": mode,
+                                  **candidate_diagnostics(M, y_tr, pos, K),
+                                  **set_diagnostics(M_te, y_te, np.ones(len(y_te), bool), K, "test")})
+                    ctx.Mte = M_te
+                    reset_smote_stats()
+                    tag = "" if mode == "seed_only" else " (true label added)"
+                    log("SoDisam" + tag, b, pl, PLL_FNS["SoDisam"](ctx, M, K, cfg, rseed), len(pos))
+        print(f"[holdout] {name}: test {splits[-1]['test_start'][:10]} .. {splits[-1]['test_end'][:10]} "
+              f"({unit}, {len(te)} rows) done ({time.time()-t0:.0f}s)", flush=True)
+
+    fm = pd.DataFrame(rows); pr = pd.concat(preds, ignore_index=True)
+    fm.to_csv(os.path.join(out, "holdout_metrics.csv"), index=False)
+    pd.DataFrame(splits).to_csv(os.path.join(out, "holdout_splits.csv"), index=False)
+    pd.DataFrame(cands).to_csv(os.path.join(out, "holdout_candidate_diagnostics.csv"), index=False)
+    pr.to_csv(os.path.join(out, "holdout_predictions.csv.gz"), index=False)
+
+    rng = np.random.RandomState(cfg.master_seed)
+    summ, diffs = [], []
+    for name, g in pr.groupby("dataset"):
+        days = np.unique(g.day.values)
+        first = g[g.method == "Supervised LR"]
+        dix = np.searchsorted(days, first.day.values)
+        W = rng.multinomial(len(days), np.ones(len(days)) / len(days), size=cfg.holdout_boot)[:, dix].astype(float)
+        boot = {}
+        for (meth, b), h in g.groupby(["method", "budget"]):
+            yp = np.stack([hh.y_pred.values for _, hh in h.groupby("placement")])
+            yt = first.y_true.values
+            pt = np.array([_fast_scores(yt, yp[p]) for p in range(len(yp))]).mean(0)
+            bs = np.array([np.array([_fast_scores(yt, yp[p], w) for p in range(len(yp))]).mean(0) for w in W])
+            boot[(meth, b)] = bs
+            pl_sd = fm[(fm.dataset == name) & (fm.method == meth) & (fm.budget == b)][["accuracy", "macro_f1"]].std(ddof=1)
+            summ.append({"dataset": name, "method": meth, "budget": b,
+                         "accuracy": pt[0], "acc_ci_lo": np.percentile(bs[:, 0], 2.5),
+                         "acc_ci_hi": np.percentile(bs[:, 0], 97.5), "acc_placement_sd": pl_sd.accuracy,
+                         "macro_f1": pt[1], "f1_ci_lo": np.percentile(bs[:, 1], 2.5),
+                         "f1_ci_hi": np.percentile(bs[:, 1], 97.5), "f1_placement_sd": pl_sd.macro_f1,
+                         "n_placements": len(yp)})
+        full = boot[("Supervised LR", 1.0)]
+        for b in sorted({k[1] for k in boot if k[1] < 1.0}):
+            for a_, r_ in [("SoDisam", "Supervised LR (seed only)"), ("SoDisam", "LR, DT-CG hard labels"),
+                           ("SoDisam", "Supervised LR")]:
+                if (a_, b) not in boot:
+                    continue
+                ref = full if r_ == "Supervised LR" else boot[(r_, b)]
+                d = boot[(a_, b)] - ref
+                pt = [x for x in summ if x["dataset"] == name and x["budget"] == b and x["method"] == a_][0]
+                pr_ = [x for x in summ if x["dataset"] == name and x["method"] == r_ and
+                       x["budget"] == (1.0 if r_ == "Supervised LR" else b)][0]
+                for j, met, mg in [(0, "accuracy", cfg.margin_acc), (1, "macro_f1", cfg.margin_f1)]:
+                    lo1 = np.percentile(d[:, j], 100 * cfg.alpha)
+                    diffs.append({"dataset": name, "budget": b, "comparison": f"{a_} - {r_}", "metric": met,
+                                  "mean_diff": pt[met] - pr_[met],
+                                  "ci95_lo": np.percentile(d[:, j], 2.5), "ci95_hi": np.percentile(d[:, j], 97.5),
+                                  "lower_1sided_95": lo1,
+                                  "noninferior_margin": bool(lo1 > -mg) if r_ == "Supervised LR" else np.nan,
+                                  "share_boot_gt0": float((d[:, j] > 0).mean())})
+    s = pd.DataFrame(summ); s.round(4).to_csv(os.path.join(out, "holdout_summary.csv"), index=False)
+    dd = pd.DataFrame(diffs); dd.round(4).to_csv(os.path.join(out, "holdout_differences.csv"), index=False)
+    mean = s.groupby(["method", "budget"])[["accuracy", "macro_f1"]].mean().unstack("method")
+    mean.round(4).to_csv(os.path.join(out, "holdout_summary_mean.csv"))
+    cd = pd.DataFrame(cands)
+    cd.groupby(["dataset", "cand_mode", "budget"])[["recall_unl", "recall_test", "ambig_rate_unl",
+                                                     "singleton_err_unl", "singleton_err_test"]] \
+        .mean().round(4).to_csv(os.path.join(out, "holdout_coverage.csv"))
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        print("\n[holdout] accuracy / macro-F1, mean over datasets:"); print(mean.round(3))
+    print(f"[holdout] done in {time.time()-t0:.0f}s -> {out}")
+
+
+def run_seed_heldout_coverage(cfg: Config):
+    out = os.path.join(cfg.out_dir, "coverage_r2"); os.makedirs(out, exist_ok=True)
+    rows = []; t0 = time.time(); K = 4
+    for ds_i, name in enumerate(cfg.datasets):
+        ds = load_dataset(cfg, name); spd = ds.steps_per_day
+        for f in make_folds(ds, cfg):
+            tr = f["tr"]; X_tr, y_tr = ds.X[tr], ds.y[tr]
+            for pl in range(cfg.placements(name)):
+                rseed = derived_seed(cfg, ds_i, f["fold"], pl)
+                for b in [b for b in cfg.budgets if b < 1.0]:
+                    pos, cid = seed_indices(len(tr), spd, cfg.chunk_days(name), b, rseed, return_chunks=True)
+                    chunks = np.unique(cid)
+                    if len(chunks) < 2:
+                        rows.append({"dataset": name, "fold": f["fold"], "placement": pl, "budget": b,
+                                     "n_seed_chunks": len(chunks), "n_ho": 0})
+                        continue
+                    groups = np.array_split(np.random.RandomState(rseed + 31).permutation(chunks),
+                                            min(cfg.tau_inner_folds, len(chunks)))
+                    Xs, ys = X_tr[pos], y_tr[pos]
+                    Ms, Ys = [], []
+                    for g in groups:
+                        ho = np.isin(cid, g)
+                        if ho.all() or not ho.any():
+                            continue
+                        P = _leaf_proba(_fit_tree(Xs[~ho], ys[~ho], cfg, rseed), Xs[ho], K)
+                        Ms.append(_sets_from_P(P, cfg.tau, cfg)); Ys.append(ys[ho])
+                    M = np.vstack(Ms).astype(np.float32); Y = np.concatenate(Ys)
+                    rows.append({"dataset": name, "fold": f["fold"], "placement": pl, "budget": b,
+                                 "n_seed_chunks": len(chunks),
+                                 **set_diagnostics(M, Y, np.ones(len(Y), bool), K, "ho")})
+            print(f"[seed-heldout] {name} fold {f['fold']+1} done ({time.time()-t0:.0f}s)", flush=True)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "seed_heldout_coverage.csv"), index=False)
+    print(f"[seed-heldout] done -> {out}")
+
+
+def make_coverage_three_way(cfg: Config, main_dir: str):
+    out = os.path.join(cfg.out_dir, "coverage_r2"); os.makedirs(out, exist_ok=True)
+    ho_p = os.path.join(out, "seed_heldout_coverage.csv")
+    cd = pd.read_csv(os.path.join(main_dir, "candidate_diagnostics.csv"))
+    cd = cd[cd.cand_mode == "seed_only"]
+    parts = [("Unlabeled training timesteps", cd, "", "unl"), ("Test block", cd, "test_", "test")]
+    if os.path.exists(ho_p):
+        parts.insert(1, ("Held-out labeled seed days", pd.read_csv(ho_p), "ho_", "ho"))
+    rows = []
+    for where, df, tag, suf in parts:
+        for (d, b), g in df.groupby(["dataset", "budget"]):
+            gf = g.groupby("fold").mean(numeric_only=True)
+            r = {"dataset": d, "budget": b, "evaluated_on": where}
+            for c in range(4):
+                n = gf.get(f"{tag}n_{suf}_c{c}")
+                rec = gf.get(f"{tag}recall_c{c}")
+                if rec is None:
+                    continue
+                r[f"recall_{CLASS_NAMES[c]}"] = rec.mean()
+                r[f"singleton_share_{CLASS_NAMES[c]}"] = gf[f"{tag}singleton_frac_c{c}"].mean()
+                r[f"singleton_err_{CLASS_NAMES[c]}"] = gf[f"{tag}singleton_err_c{c}"].mean()
+                r[f"n_{CLASS_NAMES[c]}"] = n.mean() if n is not None else np.nan
+            r["recall_all"] = gf[f"recall_{suf}"].mean()
+            r["singleton_err_all"] = gf[f"singleton_err_{suf}"].mean()
+            r["ambig_rate_all"] = gf[f"ambig_rate_{suf}"].mean()
+            rows.append(r)
+    t = pd.DataFrame(rows).sort_values(["dataset", "budget", "evaluated_on"])
+    t.round(4).to_csv(os.path.join(out, "table_coverage_three_way.csv"), index=False)
+    long = []
+    for _, r in t.iterrows():
+        for c in CLASS_NAMES:
+            if f"recall_{c}" in r:
+                long.append({"dataset": r.dataset, "budget": r.budget, "evaluated_on": r.evaluated_on,
+                             "class": c, "recall": r[f"recall_{c}"], "singleton_share": r[f"singleton_share_{c}"],
+                             "singleton_err": r[f"singleton_err_{c}"], "n": r[f"n_{c}"]})
+    pd.DataFrame(long).round(4).to_csv(os.path.join(out, "table_coverage_three_way_long.csv"), index=False)
+    fm = pd.read_csv(os.path.join(main_dir, "fold_metrics.csv"))
+    ex = fm[(fm.cand_mode == "seed_only") & fm.pseudo_acc_unl.notna()] if "pseudo_acc_unl" in fm else fm.iloc[:0]
+    if len(ex):
+        ex.groupby(["dataset", "method", "budget"])[["share_unl_excluded", "pseudo_acc_unl_excluded",
+                                                     "pseudo_acc_unl_inset", "pseudo_acc_unl"]] \
+            .mean().round(4).to_csv(os.path.join(out, "table_excluded_label_handling.csv"))
+    te = fm[(fm.cand_mode == "seed_only") & (fm.method == "TERIAL")]
+    if len(te):
+        cdt = cd[cd.budget == 1.0].groupby(["dataset", "fold"]).recall_test.mean()
+        te = te.groupby(["dataset", "fold"]).accuracy.mean()
+        j = pd.concat([te, cdt], axis=1).dropna()
+        j["test_set_excludes_true"] = 1 - j.recall_test
+        j.groupby("dataset").mean().round(4).to_csv(os.path.join(out, "table_terial_test_set_ceiling.csv"))
+    print("[coverage] three-way table written to", out)
+
+
+def make_ni_both_metrics(cfg: Config, main_dir: str):
+    st = pd.read_csv(os.path.join(main_dir, "stats_noninferiority.csv"))
+    st = st[st.reference == "LR_full"]
+    rows = []
+    for (mode, d, m), g in st.groupby(["cand_mode", "dataset", "method"]):
+        piv = g.pivot_table(index="budget", columns="metric", values=["noninferior", "lower_1sided", "p_holm", "mean_diff"],
+                            aggfunc="first").sort_index()
+        bs = piv.index.values
+        ni = {k: piv[("noninferior", k)].astype(bool).values for k in ("accuracy", "macro_f1")}
+        both = ni["accuracy"] & ni["macro_f1"]
+
+        def conv(ok):
+            return next((bs[i] for i in range(len(bs)) if ok[i:].all()), np.nan)
+
+        ca, cf, cb = conv(ni["accuracy"]), conv(ni["macro_f1"]), conv(both)
+        for label, b in [("accuracy convergence budget", ca), ("macro-F1 convergence budget", cf),
+                         ("joint convergence budget", cb)]:
+            r = {"cand_mode": mode, "dataset": d, "method": m, "which": label, "budget": b}
+            if np.isfinite(b):
+                for k, mg in (("accuracy", cfg.margin_acc), ("macro_f1", cfg.margin_f1)):
+                    r[f"{k}_mean_diff"] = piv.loc[b, ("mean_diff", k)]
+                    r[f"{k}_lower_1sided"] = piv.loc[b, ("lower_1sided", k)]
+                    r[f"{k}_noninferior"] = bool(piv.loc[b, ("noninferior", k)])
+                    r[f"{k}_noninferior_holm"] = bool(piv.loc[b, ("p_holm", k)] < cfg.alpha)
+            rows.append(r)
+    t = pd.DataFrame(rows)
+    t.round(4).to_csv(os.path.join(cfg.out_dir, "table_ni_both_metrics.csv"), index=False)
+    cnt = st.pivot_table(index=["cand_mode", "dataset", "budget"], columns="metric", values="noninferior",
+                         aggfunc="first").astype(bool)
+    cnt["both"] = cnt.accuracy & cnt.macro_f1
+    cnt.groupby("cand_mode").sum().to_csv(os.path.join(cfg.out_dir, "table_ni_counts.csv"))
+    print("[ni] cells non-inferior (out of 30 per mode):"); print(cnt.groupby("cand_mode").sum())
+
+
+def make_budget_ci(cfg: Config, main_dir: str, hl_dir: Optional[str]):
+    fm = pd.read_csv(os.path.join(main_dir, "fold_metrics.csv"))
+    sel = fm[((fm.method == "SoDisam") & (fm.cand_mode == "seed_only")) |
+             (fm.method == "Supervised LR (seed only)") | (fm.method == "Supervised LR")]
+    sel = sel[["dataset", "fold", "placement", "budget", "method", "accuracy", "macro_f1", "n_train", "n_test"]]
+    hp = os.path.join(hl_dir, "hardlabel_fold_metrics.csv") if hl_dir else ""
+    if hp and os.path.exists(hp):
+        hl = pd.read_csv(hp)
+        sel = pd.concat([sel, hl[hl.method == "LR, DT-CG hard labels"][sel.columns]], ignore_index=True)
+    pf = sel.groupby(["dataset", "method", "budget", "fold"])[["accuracy", "macro_f1", "n_train", "n_test"]].mean().reset_index()
+    full = pf[pf.method == "Supervised LR"].drop(columns="budget")
+    rows, drows = [], []
+    for (d, m, b), g in pf.groupby(["dataset", "method", "budget"]):
+        for met in ("accuracy", "macro_f1"):
+            mu, lo, hi, K = _nb_interval(g[met].values, g.n_train.mean(), g.n_test.mean())
+            rows.append({"dataset": d, "method": m, "budget": b, "metric": met, "mean": mu,
+                         "ci95_lo": lo, "ci95_hi": hi, "fold_sd": g[met].std(ddof=1), "n_folds": K})
+    so = pf[pf.method == "SoDisam"]
+    for d, g in so.groupby("dataset"):
+        piv = g.pivot_table(index="fold", columns="budget", values=["accuracy", "macro_f1"])
+        bs = sorted(g.budget.unique()); ntr, nte = g.n_train.mean(), g.n_test.mean()
+        for met in ("accuracy", "macro_f1"):
+            for b in bs[1:]:
+                x = (piv[(met, b)] - piv[(met, bs[0])]).dropna().values
+                mu, lo, hi, K = _nb_interval(x, ntr, nte)
+                drows.append({"dataset": d, "metric": met, "contrast": f"SoDisam {int(b*100)}% - {int(bs[0]*100)}%",
+                              "mean_diff": mu, "ci95_lo": lo, "ci95_hi": hi, "n_folds": K})
+            vals = piv[met]
+            rng_f = (vals.max(1) - vals.min(1)).values
+            drows.append({"dataset": d, "metric": met, "contrast": "SoDisam max-min over budgets (per fold)",
+                          "mean_diff": rng_f.mean(), "ci95_lo": np.nan, "ci95_hi": np.nan, "n_folds": len(rng_f)})
+            fd = full.set_index("fold")[full.set_index("fold").dataset == d][met]
+            for ref in ("Supervised LR (seed only)", "LR, DT-CG hard labels"):
+                rf = pf[(pf.dataset == d) & (pf.method == ref)]
+                for b in bs:
+                    a = piv[(met, b)]
+                    r = rf[rf.budget == b].set_index("fold")[met]
+                    for lab, rr in ((ref, r), ("Supervised LR", fd)):
+                        if lab == "Supervised LR" and ref != "Supervised LR (seed only)":
+                            continue
+                        x = (a - rr).dropna().values
+                        if len(x) < 2:
+                            continue
+                        mu, lo, hi, K = _nb_interval(x, ntr, nte)
+                        drows.append({"dataset": d, "metric": met, "contrast": f"SoDisam - {lab} @ {int(b*100)}%",
+                                      "mean_diff": mu, "ci95_lo": lo, "ci95_hi": hi, "n_folds": K})
+    t = pd.DataFrame(rows); t.round(4).to_csv(os.path.join(cfg.out_dir, "table_budget_ci.csv"), index=False)
+    pd.DataFrame(drows).round(4).to_csv(os.path.join(cfg.out_dir, "table_budget_contrasts_ci.csv"), index=False)
+    pooled = []
+    for (m, b, met), g in t.groupby(["method", "budget", "metric"]):
+        se = (g.ci95_hi - g["mean"]) / stats.t.ppf(0.975, g.n_folds - 1)
+        mu = g["mean"].mean(); s = np.sqrt((se ** 2).sum()) / len(g)
+        pooled.append({"method": m, "budget": b, "metric": met, "mean": mu, "ci95_lo": mu - 1.96 * s,
+                       "ci95_hi": mu + 1.96 * s, "n_envs": len(g)})
+    pd.DataFrame(pooled).round(4).to_csv(os.path.join(cfg.out_dir, "table_budget_ci_pooled.csv"), index=False)
+    try:
+        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    except Exception:
+        return
+    style = {"SoDisam": ("#c0392b", "SoDisam (DT-CG)"), "Supervised LR (seed only)": ("#2c3e50", "LR, seed only"),
+             "LR, DT-CG hard labels": ("#7f8c8d", "LR, DT-CG hard labels")}
+    for met, lab in (("accuracy", "Accuracy"), ("macro_f1", "Macro-F1")):
+        fig, axs = plt.subplots(2, 3, figsize=(12, 6.5), sharex=True)
+        for ax, d in zip(axs.ravel(), cfg.datasets):
+            g = t[(t.dataset == d) & (t.metric == met)]
+            for m, (col, name) in style.items():
+                h = g[(g.method == m) & (g.budget < 1.0)].sort_values("budget")
+                if h.empty:
+                    continue
+                x = h.budget * 100
+                ax.plot(x, h["mean"], "o-", color=col, label=name, lw=1.6, ms=4)
+                ax.fill_between(x, h.ci95_lo, h.ci95_hi, color=col, alpha=0.15, lw=0)
+            f = g[g.method == "Supervised LR"]
+            if len(f):
+                ax.axhline(f["mean"].iloc[0], color="k", ls="--", lw=1, label="LR, all labels")
+                ax.axhspan(f.ci95_lo.iloc[0], f.ci95_hi.iloc[0], color="k", alpha=0.06, lw=0)
+            k = int(g.n_folds.max()) if len(g) else 0
+            ax.set_title(f"{d.replace('_', ' ')} ({k} folds)", fontsize=10)
+            ax.grid(alpha=0.3)
+        for ax in axs[-1]:
+            ax.set_xlabel("Annotation budget (% of training timesteps)")
+        for ax in axs[:, 0]:
+            ax.set_ylabel(lab)
+        axs[0, 0].legend(fontsize=8, loc="lower right")
+        fig.tight_layout()
+        fig.savefig(os.path.join(cfg.out_dir, f"fig_budget_ci_{met}.png"), dpi=200); plt.close(fig)
+    print("[ci] budget intervals written to", cfg.out_dir)
+
+
+def make_tau_relation(cfg: Config, main_dir: str):
+    p = os.path.join(main_dir, "tau_sweep.csv")
+    if not os.path.exists(p):
+        print("[tau] tau_sweep.csv not found, skipped"); return
+    ts = pd.read_csv(p)
+    cols = [c for c in ["recall_unl", "ambig_rate_unl", "mean_size_unl", "singleton_frac_unl", "singleton_err_unl",
+                        "recall_test", "ambig_rate_test", "accuracy", "macro_f1"] + [f"recall_c{c}" for c in range(4)]
+            if c in ts.columns]
+    g = ts.groupby(["dataset", "budget", "tau", "fold"])[cols].mean().groupby(["dataset", "budget", "tau"]).mean().reset_index()
+    g.round(4).to_csv(os.path.join(cfg.out_dir, "table_tau_relation.csv"), index=False)
+    cr = []
+    for (d, b), h in g.dropna(subset=["accuracy"]).groupby(["dataset", "budget"]):
+        best = h.loc[h.accuracy.idxmax()]
+        at = h[np.isclose(h.tau, cfg.tau)]
+        cr.append({"dataset": d, "budget": b,
+                   "spearman_recall_vs_acc": stats.spearmanr(h.recall_unl, h.accuracy)[0] if len(h) > 2 else np.nan,
+                   "spearman_ambig_vs_acc": stats.spearmanr(h.ambig_rate_unl, h.accuracy)[0] if len(h) > 2 else np.nan,
+                   "best_tau_acc": best.tau, "best_acc": best.accuracy,
+                   "acc_at_fixed_tau": at.accuracy.mean() if len(at) else np.nan,
+                   "f1_at_fixed_tau": at.macro_f1.mean() if len(at) else np.nan,
+                   "best_f1": h.macro_f1.max(), "best_tau_f1": h.loc[h.macro_f1.idxmax()].tau,
+                   "recall_at_fixed_tau": at.recall_unl.mean() if len(at) else np.nan,
+                   "ambig_at_fixed_tau": at.ambig_rate_unl.mean() if len(at) else np.nan})
+    pd.DataFrame(cr).round(4).to_csv(os.path.join(cfg.out_dir, "table_tau_tradeoff.csv"), index=False)
+    try:
+        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    except Exception:
+        return
+    bs = sorted(g.budget.unique())
+    rows_ = [("recall_unl", "Coverage (unlabeled)"), ("ambig_rate_unl", "Share of sets with >1 class"),
+             ("accuracy", "SoDisam accuracy"), ("macro_f1", "SoDisam macro-F1")]
+    fig, axs = plt.subplots(len(rows_), len(bs), figsize=(4.6 * len(bs), 2.6 * len(rows_)), sharex=True, squeeze=False)
+    cmap = plt.get_cmap("tab10")
+    for j, b in enumerate(bs):
+        for i, (c, lab) in enumerate(rows_):
+            ax = axs[i, j]
+            for k, d in enumerate(cfg.datasets):
+                h = g[(g.dataset == d) & (g.budget == b)].dropna(subset=[c]).sort_values("tau")
+                ax.plot(h.tau, h[c], "o-", ms=3, lw=1.3, color=cmap(k), label=d.replace("_", " "))
+            ax.axvline(cfg.tau, color="k", ls=":", lw=1)
+            ax.grid(alpha=0.3)
+            if j == 0: ax.set_ylabel(lab, fontsize=9)
+            if i == 0: ax.set_title(f"{int(b*100)}% budget", fontsize=10)
+            if i == len(rows_) - 1: ax.set_xlabel(r"$\tau$")
+    axs[0, -1].legend(fontsize=7, loc="upper right")
+    fig.tight_layout(); fig.savefig(os.path.join(cfg.out_dir, "fig_tau_relation.png"), dpi=200); plt.close(fig)
+    print("[tau] relation tables written to", cfg.out_dir)
+
+
+def make_budget_effort(cfg: Config, main_dir: str):
+    ts = pd.read_csv(os.path.join(main_dir, "tau_selection.csv"))
+    fd = pd.read_csv(os.path.join(main_dir, "fold_dates.csv"))
+    ts = ts.merge(fd[["dataset", "fold", "n_train"]], on=["dataset", "fold"], how="left")
+    unit = {d: ("weeks" if d == "Floor_S" else "days") for d in ts.dataset.unique()}
+    g = ts.groupby(["dataset", "budget"]).agg(n_train=("n_train", "mean"), seed_timesteps=("n_seed", "mean"),
+                                              seed_days=("seed_days", "mean"),
+                                              labeling_sessions=("n_seed_chunks", "mean")).reset_index()
+    g["session_unit"] = g.dataset.map(unit)
+    g["share_of_training"] = g.seed_timesteps / g.n_train
+    g.round(3).to_csv(os.path.join(cfg.out_dir, "table_budget_effort.csv"), index=False)
+    print("[effort] budget-to-effort table written to", cfg.out_dir)
+
+
+def _imbalance_table(dirs, out_path):
+    rows = []
+    for imb, d in dirs:
+        fp = os.path.join(d, "fold_metrics.csv"); pp = os.path.join(d, "per_class_metrics.csv")
+        if not (os.path.exists(fp) and os.path.exists(pp)):
+            continue
+        pc = pd.read_csv(pp, keep_default_na=False)
+        pc = pc[pc.cand_mode.isin(["none", "seed_only"]) & pc.method.isin(["SoDisam", "Supervised LR", "Supervised LR (seed only)"])]
+        for c in ["budget", "f1", "recall"]:
+            pc[c] = pd.to_numeric(pc[c], errors="coerce")
+        piv = pc.pivot_table(index=["dataset", "method", "budget"], columns="cls", values="f1").reset_index()
+        piv.columns.name = None
+        fm = pd.read_csv(fp, keep_default_na=False)
+        fm = fm[fm.cand_mode.isin(["none", "seed_only"]) & fm.method.isin(["SoDisam", "Supervised LR", "Supervised LR (seed only)"])]
+        for c in ["accuracy", "macro_f1", "budget"]:
+            fm[c] = pd.to_numeric(fm[c])
+        g = fm.groupby(["dataset", "method", "budget"])[["accuracy", "macro_f1"]].mean().reset_index()
+        g = g.merge(piv, on=["dataset", "method", "budget"], how="left")
+        g.insert(0, "imbalance", imb); rows.append(g)
+    t = pd.concat(rows); t.round(4).to_csv(out_path, index=False)
+    m = t.groupby(["imbalance", "method", "budget"])[["accuracy", "macro_f1"]].mean().reset_index()
+    m.round(4).to_csv(out_path.replace(".csv", "_mean.csv"), index=False)
+    return m
+
+
+def run_imbalance_extra(cfg: Config, main_dir: str):
+    for imb in cfg.r2_imbalance_modes:
+        sc = _subcfg(cfg, f"imbalance_{imb}", imbalance=imb, cand_modes=("seed_only",), full_methods=("SoDisam",))
+        run_experiment(sc); run_report(sc)
+    dirs = [("none", main_dir)]
+    for imb in ("smote", "weight") + tuple(cfg.r2_imbalance_modes):
+        for base in (cfg.out_dir, main_dir):
+            d = os.path.join(base, f"imbalance_{imb}")
+            if os.path.exists(os.path.join(d, "fold_metrics.csv")):
+                dirs.append((imb, d)); break
+    m = _imbalance_table(dirs, os.path.join(cfg.out_dir, "table_imbalance_all.csv"))
+    with pd.option_context("display.width", 200):
+        print(m[m.budget.isin([0.1, 0.2, 1.0])].round(3).to_string(index=False))
+
+
+def run_round2(cfg: Config, main_dir: str, hl_dir: Optional[str]):
+    os.makedirs(cfg.out_dir, exist_ok=True)
+    parts = set(cfg.r2_parts)
+    if "tables" in parts:
+        make_ni_both_metrics(cfg, main_dir)
+        make_budget_ci(cfg, main_dir, hl_dir)
+        make_tau_relation(cfg, main_dir)
+        make_budget_effort(cfg, main_dir)
+    if "seedcov" in parts:
+        run_seed_heldout_coverage(cfg)
+    if "tables" in parts or "seedcov" in parts:
+        make_coverage_three_way(cfg, main_dir)
+    if "holdout" in parts:
+        run_holdout(cfg)
+    if "imbalance" in parts:
+        run_imbalance_extra(cfg, main_dir)
+    with open(os.path.join(cfg.out_dir, "run_config_r2.json"), "w") as fh:
+        json.dump({**asdict(cfg), "main_dir": main_dir, "hl_dir": hl_dir}, fh, indent=2, default=str)
+    print("\n[r2] all requested parts done ->", cfg.out_dir)
 
 
 def run_hardlabel(cfg: Config, main_dir: Optional[str] = None):
@@ -1427,7 +1983,7 @@ def parse_args():
     ap = argparse.ArgumentParser(description="Partial label learning with DT-CG candidate sets for building occupancy estimation.")
     ap.add_argument("mode", nargs="?", default=None,
                     choices=["all", "revision", "coverage", "decomp", "imbalance-sens", "tau-select-sens",
-                             "replicate", "audit", "run", "tau-sweep", "report", "tables", "hardlabel"])
+                             "replicate", "audit", "run", "tau-sweep", "report", "tables", "hardlabel", "r2"])
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--datasets", nargs="+")
@@ -1445,7 +2001,7 @@ def parse_args():
     ap.add_argument("--budget-methods", default=None, help="comma list, default SoDisam")
     ap.add_argument("--dt-class-weight", choices=["none", "balanced"])
     ap.add_argument("--min-set-size", type=int)
-    ap.add_argument("--imbalance", choices=["smote", "none", "weight"])
+    ap.add_argument("--imbalance", choices=["smote", "none", "weight", "ros", "rus", "logit_adj"])
     ap.add_argument("--smote-k", type=int); ap.add_argument("--smote-ratio", type=float)
     ap.add_argument("--proxy-abs", type=float); ap.add_argument("--proxy-rel", type=float)
     ap.add_argument("--lr-class-weight", choices=["none", "balanced"])
@@ -1453,7 +2009,9 @@ def parse_args():
     ap.add_argument("--no-tau-pll", action="store_true", help="tau sweep without downstream SoDisam")
     ap.add_argument("--lr-check", action="store_true")
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--main-dir", default=None, help="hardlabel: folder with the main run's fold_metrics.csv")
+    ap.add_argument("--main-dir", default=None, help="folder with the main run's outputs")
+    ap.add_argument("--hl-dir", default=None, help="r2: folder with hardlabel_fold_metrics.csv")
+    ap.add_argument("--r2-parts", default=None, help="r2: comma list of tables,seedcov,holdout,imbalance")
     a, _unknown = ap.parse_known_args()
     if a.mode is None:
         a.mode = IDE_MODE
@@ -1469,6 +2027,12 @@ def parse_args():
         a.tau_mode = a.tau_mode or IDE_TAU_MODE
         a.tau = a.tau if a.tau is not None else IDE_TAU
         a.tau_target = a.tau_target if a.tau_target is not None else IDE_TAU_TARGET
+        a.main_dir = a.main_dir or IDE_MAIN_DIR
+        a.hl_dir = a.hl_dir or IDE_HL_DIR
+        a.r2_parts = a.r2_parts or ",".join(IDE_R2_PARTS)
+        a.r2_imbalance = ",".join(IDE_R2_IMBALANCE)
+        a.holdout_frac = IDE_HOLDOUT_FRAC
+        a.holdout_placements = IDE_HOLDOUT_PLACEMENTS
     a.data_dir = a.data_dir or Config.data_dir
     a.out_dir = a.out_dir or Config.out_dir
     return a
@@ -1500,14 +2064,20 @@ def build_cfg(a) -> Config:
     if a.lr_class_weight: c.lr_class_weight = None if a.lr_class_weight == "none" else a.lr_class_weight
     if a.lag_mode: c.lag_mode = a.lag_mode
     if a.no_tau_pll: c.tau_run_pll = False
+    if a.r2_parts: c.r2_parts = tuple(a.r2_parts.split(","))
+    if getattr(a, "r2_imbalance", None): c.r2_imbalance_modes = tuple(a.r2_imbalance.split(","))
+    if getattr(a, "holdout_frac", None): c.holdout_frac = a.holdout_frac
+    if getattr(a, "holdout_placements", None): c.holdout_placements = a.holdout_placements
     if c.quick:
         c.tau_budgets = (0.10,); c.decomp_budgets = (0.10,)
+        c.holdout_placements = min(c.holdout_placements, 2); c.holdout_boot = 200
     return c
 
 
 if __name__ == "__main__":
     args = parse_args()
     cfg = build_cfg(args)
+    print(f"[paths] data:    {cfg.data_dir}\n[paths] results: {args.main_dir}\n[paths] output:  {cfg.out_dir}")
     if args.mode == "revision":
         run_coverage_pack(cfg)
         run_decomposition(cfg)
@@ -1524,6 +2094,8 @@ if __name__ == "__main__":
         run_tau_select_sensitivity(cfg)
     elif args.mode == "replicate":
         run_replication(cfg)
+    elif args.mode == "r2":
+        run_round2(cfg, main_dir=args.main_dir or cfg.out_dir, hl_dir=args.hl_dir)
     elif args.mode == "hardlabel":
         run_hardlabel(cfg, main_dir=args.main_dir)
     elif args.mode == "tables":
